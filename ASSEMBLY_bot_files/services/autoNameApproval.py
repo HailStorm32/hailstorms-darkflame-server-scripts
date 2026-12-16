@@ -6,6 +6,7 @@ import time
 import logging
 import sys
 import math
+from ASSEMBLY_bot_files.review_batches import completed_output_text, parse_name_rejections
 from ASSEMBLY_bot_files.ASSEMBLY_botSettings import GPT_API_KEY, DATABASE_IP, DATABASE_NAME, DATABASE_USER, DATABASE_PASS, NAME_CHECK_FREQ, MAX_NAMES, LOG_TO_FILE, LOG_FILE, DEBUG, FULL_NAME_APPROVAL_GPT_SYSTEM_MESSAGE, TRACK_OFFENSES
 
 MODULE_NAME = "[NameApproval]"
@@ -45,6 +46,8 @@ def check_DB_connection(connection):
         bool: True if the connection is active or successfully reconnected, False otherwise.
     """
     try:
+        if connection is None:
+            return False
         if not connection.is_connected():
             print(MODULE_NAME + ": Lost connection to MySQL DB, attempting to reconnect...")
             connection.reconnect(attempts=3, delay=5)
@@ -65,56 +68,70 @@ def check_DB_connection(connection):
 
 
 def pull_char_names(connection):
-    """
-    Retrieve pending character names from the database.
-
-    Args:
-        connection (object): A MySQL database connection object.
-
-    Returns:
-        list[str]: A list of strings containing pending character names, or None if the
-              database connection is invalid.
-              Ex = ['JohnDoe', 'JaneDoe', 'Player123']
-    """
-    if not check_DB_connection(connection):
-        print(MODULE_NAME + ": No mysql connection, unable to check for character names")
-        return None
-
-    cursor = connection.cursor()
-    cursor.execute("SELECT pending_name FROM charinfo WHERE pending_name <> '' AND needs_rename='0';")
-    result = cursor.fetchall()
-
-    # Convert the list of tuples to a list of names
-    result = [name[0] for name in result]
-
-    return result
+    """Return stable IDs and exact pending names for character review."""
+    return pull_pending_names(
+        connection, "SELECT id, pending_name FROM charinfo WHERE pending_name <> '' AND needs_rename = 0"
+    )
 
 
 def pull_pet_names(connection):
-    """
-    Retrieve approved pet names from the database.
+    """Return stable IDs and exact pending names for pet review."""
+    return pull_pending_names(connection, "SELECT id, pet_name FROM pet_names WHERE approved = 1")
 
-    Args:
-        connection (object): A MySQL database connection object.
 
-    Returns:
-        list[str]: A list of strings containing approved pet names, or None if the
-              database connection is invalid.
-              Ex = ['Fluffy', 'Buddy', 'Max']
-
-    """
+def pull_pending_names(connection, query):
     if not check_DB_connection(connection):
-        print(MODULE_NAME + ": No mysql connection, unable to check for pet names")
         return None
-
     cursor = connection.cursor()
-    cursor.execute("SELECT pet_name FROM pet_names WHERE approved='1'")
-    result = cursor.fetchall()
+    try:
+        cursor.execute(query)
+        return cursor.fetchall()
+    finally:
+        cursor.close()
 
-    # Convert the list of tuples to a list of names
-    result = [name[0] for name in result]
 
-    return result
+def apply_reviewed_names(connection, rows, rejections, name_type):
+    """Apply only unchanged rows from the snapshot; return actual changes."""
+    rejected_by_name = {entry["name"]: entry["reason"] for entry in rejections}
+    if name_type == "character":
+        reject_sql = (
+            "UPDATE charinfo SET needs_rename = 1 "
+            "WHERE id = %s AND BINARY pending_name = BINARY %s AND needs_rename = 0"
+        )
+        approve_sql = (
+            "UPDATE charinfo SET name = pending_name, pending_name = '' "
+            "WHERE id = %s AND BINARY pending_name = BINARY %s AND needs_rename = 0"
+        )
+    elif name_type == "pet":
+        reject_sql = (
+            "UPDATE pet_names SET approved = 0 "
+            "WHERE id = %s AND BINARY pet_name = BINARY %s AND approved = 1"
+        )
+        approve_sql = (
+            "UPDATE pet_names SET approved = 2 "
+            "WHERE id = %s AND BINARY pet_name = BINARY %s AND approved = 1"
+        )
+    else:
+        raise ValueError("Unknown name type")
+
+    updated = 0
+    rejected = []
+    cursor = connection.cursor()
+    try:
+        for row_id, name in rows:
+            reject = name in rejected_by_name
+            cursor.execute(reject_sql if reject else approve_sql, (row_id, name))
+            if cursor.rowcount == 1:
+                updated += 1
+                if reject:
+                    rejected.append({"id": row_id, "name": name, "reason": rejected_by_name[name]})
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        cursor.close()
+    return updated, rejected
 
 
 def make_GPT_request(client, nameList):
@@ -173,22 +190,17 @@ def make_GPT_request(client, nameList):
         print(err_msg)
         raise NameApprovalOpenAIError(err_msg, original_exception=e)
 
-    if response.status == "incomplete":
-        incomplete_reason = getattr(response.incomplete_details, "reason", "unknown")
-        print(MODULE_NAME + ": GPT response was incomplete due to " + str(incomplete_reason))
-
-    print(MODULE_NAME + ": Received response from OpenAI")
-    if response.output_text and DEBUG:
-        print(MODULE_NAME + ": Raw GPT response: " + response.output_text + "\n\n")
-
-    # Convert the JSON response to a dictionary
+    text = completed_output_text(response)
+    if text is None:
+        print(f"{MODULE_NAME}: No usable name review response (status={response.status})")
+        return None
+    if DEBUG:
+        print(MODULE_NAME + ": Raw GPT response: " + text + "\n\n")
     try:
-        namesToReject = json.loads(response.output_text)
-    except Exception as e:
-        print(MODULE_NAME + ": Failed to convert GPT response to JSON\nError: " + str(e))
-        namesToReject = None
-
-    return namesToReject
+        return parse_name_rejections(text, nameList)
+    except (ValueError, TypeError) as e:
+        print(f"{MODULE_NAME}: Invalid name review response: {e}")
+        return None
 
 
 def check_names(openAIClient, nameList):
@@ -300,12 +312,12 @@ def report_offenses(connection, rejectedNames, name_type):
 
         # Get the account who submitted the name
         if name_type == "character":
-            cursor.execute("SELECT account_id FROM charinfo WHERE pending_name = %s", (name,))
+            cursor.execute("SELECT account_id FROM charinfo WHERE id = %s", (rejected["id"],))
             result = cursor.fetchone()
             account_id = result[0] if result else None  # Get value from tuple
 
         elif name_type == "pet":
-            cursor.execute("SELECT owner_id FROM pet_names WHERE pet_name = %s", (name,))
+            cursor.execute("SELECT owner_id FROM pet_names WHERE id = %s", (rejected["id"],))
             result = cursor.fetchone()
             owner_id = result[0] if result else None  # Get value from tuple
 
@@ -376,8 +388,6 @@ def main(on_api_error=None):
     global LOG_TO_FILE
     global _API_ERROR_NOTIFIED
 
-    totalNamesToReject = {}
-
     print(MODULE_NAME + ": Starting up...")
 
     # Setup logging
@@ -406,7 +416,7 @@ def main(on_api_error=None):
 
         print(MODULE_NAME + ": Starting name check...")
 
-        if LOG_FILE:
+        if LOG_TO_FILE:
             name_logger.info("\n\n********************************\n********* STARTING NAME CHECK\n********************************\n")
 
         # Connect to the database
@@ -425,126 +435,40 @@ def main(on_api_error=None):
 
         namesChecked = False
 
-        # Pull names from the database
-        charNames = pull_char_names(connection)
-        petNames = pull_pet_names(connection)
-
-        #---------------------------------------------------------------------
-        # Check character names
-        #---------------------------------------------------------------------
-        print(MODULE_NAME + ": Checking character names...")
         try:
-            totalNamesToReject = check_names(openAIClient, charNames)
+            for name_type, pull_names in (("character", pull_char_names), ("pet", pull_pet_names)):
+                rows = pull_names(connection)
+                if not rows:
+                    continue
+                # Release the read transaction before waiting on the API.
+                connection.rollback()
+                names = list(dict.fromkeys(name for _, name in rows))
+                result = check_names(openAIClient, names)
+                if result is None or not check_DB_connection(connection):
+                    continue
+
+                updated, rejected = apply_reviewed_names(
+                    connection, rows, result["namesToReject"], name_type
+                )
+                namesChecked = namesChecked or bool(updated)
+                print(f"{MODULE_NAME}: Updated {updated} {name_type} names; rejected {len(rejected)}")
+                if LOG_TO_FILE:
+                    log_names_checked_and_rejected(
+                        name_logger, {"namesToReject": rejected, "totalNumOfNames": len(names)}, names
+                    )
+                if TRACK_OFFENSES and rejected:
+                    report_offenses(connection, rejected, name_type)
+
         except NameApprovalOpenAIError as e:
             disable_name_approval("API Error")
             if on_api_error and not _API_ERROR_NOTIFIED:
                 _API_ERROR_NOTIFIED = True
                 try:
-                    on_api_error(
-                        f"OpenAI API error occurred; disabling automatic name approval. Error: \n{str(e)}"
-                    )
+                    on_api_error(f"OpenAI API error; disabling automatic name approval: {e}")
                 except Exception as notify_err:
-                    print(f"{MODULE_NAME}: ERROR: Failed to notify bot about OpenAI API error: {notify_err}")
-
-            if connection:
-                connection.close()
-
-            continue
-
-        if totalNamesToReject:
-
-            # Ensure we have a database connection
-            if check_DB_connection(connection):
-
-                cursor = connection.cursor()
-
-                # Check if there are any names to reject
-                if len(totalNamesToReject["namesToReject"]) > 0:
-
-                    # Reject the names
-                    names_to_reject = ["'" + entry["name"] + "'" for entry in totalNamesToReject["namesToReject"]]
-                    cursor.execute("UPDATE charinfo SET needs_rename='1' WHERE pending_name IN (" + ", ".join(names_to_reject) + ");")
-
-                #Approve remaining names
-                cursor.execute("UPDATE charinfo SET name = pending_name WHERE pending_name != '' AND needs_rename = '0';") #Set the name to the pending name
-                cursor.execute("UPDATE charinfo SET pending_name = '' WHERE pending_name != '' AND needs_rename = '0';") #Clear the pending name
-
-                # Commit the changes
-                connection.commit()
-
-                namesChecked = True
-                print(MODULE_NAME + ": Checked " + str(totalNamesToReject["totalNumOfNames"]) + " character names and rejected " + str(len(totalNamesToReject["namesToReject"])) + " names")
-
-                if TRACK_OFFENSES:
-                    report_offenses(connection, totalNamesToReject["namesToReject"], "character")
-
-            else:
-                print(MODULE_NAME + ": No mysql connection, unable to moderate character names")
-
-        else:
-            print(MODULE_NAME + ": No character names to approve, skipping...")
-
-        # Log the names checked and rejected
-        if LOG_TO_FILE:
-            log_names_checked_and_rejected(name_logger, totalNamesToReject, charNames)
-
-
-        #---------------------------------------------------------------------
-        # Check pet names
-        #---------------------------------------------------------------------
-        print(MODULE_NAME + ": Checking pet names...")
-        try:
-            totalNamesToReject = check_names(openAIClient, petNames)
-        except NameApprovalOpenAIError as e:
-            disable_name_approval("API Error")
-            if on_api_error and not _API_ERROR_NOTIFIED:
-                _API_ERROR_NOTIFIED = True
-                try:
-                    on_api_error(
-                        f"OpenAI API error occurred; disabling automatic name approval. Error: \n{str(e)}"
-                    )
-                except Exception as notify_err:
-                    print(f"{MODULE_NAME}: ERROR: Failed to notify bot about OpenAI API error: {notify_err}")
-
-            if connection:
-                connection.close()
-            continue
-
-        if totalNamesToReject:
-
-            # Ensure we have a database connection
-            if check_DB_connection(connection):
-
-                cursor = connection.cursor()
-
-                # Check if there are any names to reject
-                if len(totalNamesToReject["namesToReject"]) > 0:
-
-                    # Reject the names
-                    names_to_reject = ["'" + entry["name"] + "'" for entry in totalNamesToReject["namesToReject"]]
-                    cursor.execute("UPDATE pet_names SET approved ='0' WHERE pet_name IN (" + ", ".join(names_to_reject) + ");")
-
-                #Approve remaining names
-                cursor.execute("UPDATE pet_names SET approved = '2' WHERE approved != '0';")
-
-                # Commit the changes
-                connection.commit()
-
-                namesChecked = True
-                print(MODULE_NAME + ": Checked " + str(totalNamesToReject["totalNumOfNames"]) + " character names and rejected " + str(len(totalNamesToReject["namesToReject"])) + " names")
-
-                if TRACK_OFFENSES:
-                    report_offenses(connection, totalNamesToReject["namesToReject"], "pet")
-
-            else:
-                print(MODULE_NAME + ": No mysql connection, unable to moderate pet names")
-
-        else:
-            print(MODULE_NAME + ": No pet names to approve, skipping...")
-
-        # Log the names checked and rejected
-        if LOG_TO_FILE:
-            log_names_checked_and_rejected(name_logger, totalNamesToReject, petNames)
+                    print(f"{MODULE_NAME}: Failed to notify bot: {notify_err}")
+        except Error as e:
+            print(f"{MODULE_NAME}: Database error during name review: {e}")
 
         if not namesChecked:
             print(MODULE_NAME + ": No names to check this round")
@@ -556,7 +480,7 @@ def main(on_api_error=None):
         except Exception:
             pass
 
-        if LOG_FILE:
+        if LOG_TO_FILE:
             name_logger.info("\n\n********************************\n********* ^^ END NAME CHECK ^^\n********************************\n")
 
         # Sleep for a set amount of time

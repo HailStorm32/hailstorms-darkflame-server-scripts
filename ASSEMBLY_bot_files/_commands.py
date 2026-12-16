@@ -4,11 +4,19 @@ import json
 import os
 import time
 from openai import OpenAI
+from ASSEMBLY_bot_files.review_batches import parse_whitelist_batch
 from ASSEMBLY_bot_files.ASSEMBLY_botSettings import COMMAND_ROLE, BOT_CHANNEL, WHITELIST_CHANNEL, WHITELIST_FILE, GPT_API_KEY
 
 class BotCommands():
     def __init__(self):
         super().__init__()
+
+    async def _report_whitelist_error(self, interaction):
+        text = "Whitelist update stopped. Check the bot log before retrying."
+        if interaction.response.is_done():
+            await interaction.edit_original_response(content=text)
+        else:
+            await interaction.response.send_message(text, ephemeral=True)
 
     def _setup_commands(self):
         """
@@ -392,6 +400,7 @@ class BotCommands():
                 if not os.access(WHITELIST_FILE, os.R_OK):
                     print(f"{self._MODULE_NAME}: ERROR: Whitelist file `{WHITELIST_FILE}` is not readable.")
                     await interaction.response.send_message(f"Whitelist file `{WHITELIST_FILE}` is not readable.", ephemeral=True)
+                    return
 
                 # Ensure the whitelist file is writable
                 if not os.access(WHITELIST_FILE, os.W_OK):
@@ -406,82 +415,91 @@ class BotCommands():
                     await interaction.response.send_message(f"Whitelist channel `{WHITELIST_CHANNEL}` not found.", ephemeral=True)
                     return
 
-                # grab all messages into a list
-                messages = []
-                async for msg in whitelist_channel.history(limit=None):
-                    messages.append(msg)
-
-                # Process the messages to update the whitelist
-                whitelist_data = []
-                for message in messages:
-                    content = message.content.strip()
-                    if content:
-                        whitelist_data.append(content)
-
-                if not whitelist_data:
-                    await interaction.response.send_message("No valid whitelist data found in the channel.", ephemeral=True)
+                await interaction.response.defer(ephemeral=True, thinking=True)
+                snapshot = {
+                    str(msg.id): msg.content
+                    async for msg in whitelist_channel.history(limit=None)
+                    if msg.content.strip()
+                }
+                if not snapshot:
+                    await interaction.edit_original_response(content="No valid whitelist data found in the channel.")
                     return
 
-                await interaction.response.send_message("Processing... This could take a few minutes...", ephemeral=True)
-
-                # Convert the whitelist data into a new line separated string
-                whitelist_data = '\n'.join(whitelist_data)
-
-                # Initialize OpenAI API client
-                openAIClient = OpenAI(api_key=GPT_API_KEY)
-
-                # Send the whitelist data to GPT for processing
-                gpt_response = self._send_to_gpt(openAIClient, whitelist_data)
-
-                # Close the connection
-                openAIClient.close()
-
-                # Parse the JSON response from GPT
+                with OpenAI(api_key=GPT_API_KEY) as client:
+                    gpt_response = self._send_to_gpt(client, json.dumps(snapshot))
                 try:
-                    processed_whitelist = json.loads(gpt_response)
-                except (json.JSONDecodeError, TypeError) as e:
-                    print(f"{self._MODULE_NAME}: ERROR decoding GPT response: {e}")
-                    await interaction.response.send_message(f"Error decoding GPT response: {e}", ephemeral=True)
+                    processed = parse_whitelist_batch(gpt_response, snapshot)
+                except (ValueError, TypeError):
+                    await interaction.edit_original_response(
+                        content="Whitelist response was incomplete or invalid. No changes made."
+                    )
                     return
 
-                # Read the existing whitelist data from the file
-                existing_whitelist = set()
-                if os.path.exists(WHITELIST_FILE):
-                    with open(WHITELIST_FILE, 'r') as f:
-                        existing_whitelist = set(line.strip() for line in f if line.strip())
+                async def unchanged_message(message_id):
+                    try:
+                        message = await whitelist_channel.fetch_message(int(message_id))
+                    except discord.NotFound:
+                        return None
+                    return message if message.content == snapshot[message_id] else None
 
-                # Add only new entries to the whitelist (no duplicates)
-                new_entries = [entry for entry in processed_whitelist if entry not in existing_whitelist]
+                # Keep irrelevant/empty results and changed messages in the queue.
+                ready = {
+                    message_id: entries
+                    for message_id, entries in processed.items()
+                    if entries and await unchanged_message(message_id) is not None
+                }
+                if not ready:
+                    await interaction.edit_original_response(content="No reviewed requests ready to apply.")
+                    return
+
+                with open(WHITELIST_FILE, "r") as f:
+                    existing_whitelist = {line.strip() for line in f if line.strip()}
+                new_entries = [
+                    entry for entry in dict.fromkeys(entry for entries in ready.values() for entry in entries)
+                    if entry not in existing_whitelist
+                ]
                 if new_entries:
-                    with open(WHITELIST_FILE, 'a') as f:
-                        f.write('\n'.join(new_entries) + '\n')
+                    with open(WHITELIST_FILE, "a+") as f:
+                        f.seek(0)
+                        current = f.read()
+                        if current and not current.endswith("\n"):
+                            f.write("\n")
+                        f.write("\n".join(new_entries) + "\n")
 
-                print(f"{self._MODULE_NAME}: Added {len(new_entries)} new entries to whitelist file `{WHITELIST_FILE}`")
+                # If writing or removing the cache fails, leave all requests queued.
+                dcf_file = WHITELIST_FILE.replace(".txt", ".dcf")
+                if dcf_file != WHITELIST_FILE:
+                    try:
+                        os.remove(dcf_file)
+                    except FileNotFoundError:
+                        pass
 
-                # Delete all messages in the whitelist channel using bulk delete
-                await whitelist_channel.purge(limit=None, bulk=False) # bulk=False forces individual deletes (no 14‑day cutoff)
+                cleared = 0
+                for message_id in ready:
+                    message = await unchanged_message(message_id)
+                    if message is not None:
+                        try:
+                            await message.delete()
+                        except discord.NotFound:
+                            continue
+                        cleared += 1
 
-                print(f"{self._MODULE_NAME}: Deleted {len(messages)} messages from whitelist channel `{WHITELIST_CHANNEL}`")
-
-                # Delete the .dcf file if it exists
-                dcf_file = WHITELIST_FILE.replace('.txt', '.dcf')
-                if os.path.exists(dcf_file):
-                    os.remove(dcf_file)
-                    print(f"{self._MODULE_NAME}: Deleted whitelist dcf file `{dcf_file}`")
-
-                await interaction.edit_original_response(content=f"Whitelist updated successfully. Added {len(new_entries)} new entries.\nPlease reboot the server")
+                await interaction.edit_original_response(
+                    content=f"Added {len(new_entries)} whitelist entries and cleared {cleared} reviewed requests. "
+                            "Please reboot the server to load the updated whitelist."
+                )
 
             except FileNotFoundError as e:
                 print(f"{self._MODULE_NAME}: ERROR: Whitelist file not found: {e}")
-                await interaction.response.send_message(f"Whitelist file not found: {e}", ephemeral=True)
+                await self._report_whitelist_error(interaction)
                 return
             except discord.HTTPException as e:
                 print(f"{self._MODULE_NAME}: ERROR: Discord API error: {e}")
-                await interaction.response.send_message(f"Discord API error: {e}", ephemeral=True)
+                await self._report_whitelist_error(interaction)
                 return
             except Exception as e:
                 print(f"{self._MODULE_NAME}: Unexpected error updating whitelist: {e}")
-                await interaction.response.send_message(f"Unexpected error updating whitelist: {e}", ephemeral=True)
+                await self._report_whitelist_error(interaction)
                 return
 
         @_update_whitelist_cmd.error
