@@ -555,7 +555,7 @@ class BotHelpers():
         '''
         # Make the request to OpenAI
         try:
-            response = client.responses.create(
+            response = openAIClient.responses.create(
                 model="gpt-6-luna",
                 instructions=WHITELIST_GPT_SYSTEM_MESSAGE,
                 input=[
