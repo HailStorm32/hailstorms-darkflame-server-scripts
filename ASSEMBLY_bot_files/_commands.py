@@ -439,7 +439,7 @@ class BotCommands():
                 # Parse the JSON response from GPT
                 try:
                     processed_whitelist = json.loads(gpt_response)
-                except json.JSONDecodeError as e:
+                except (json.JSONDecodeError, TypeError) as e:
                     print(f"{self._MODULE_NAME}: ERROR decoding GPT response: {e}")
                     await interaction.response.send_message(f"Error decoding GPT response: {e}", ephemeral=True)
                     return

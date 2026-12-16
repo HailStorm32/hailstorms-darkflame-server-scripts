@@ -166,7 +166,6 @@ def make_GPT_request(client, nameList):
             reasoning={
                 "effort": "medium",
                 "summary": "auto",
-                "mode": "standard",
             },
         )
     except Exception as e:
@@ -174,8 +173,9 @@ def make_GPT_request(client, nameList):
         print(err_msg)
         raise NameApprovalOpenAIError(err_msg, original_exception=e)
 
-    if response.status == "incomplete" and response.incomplete_details.reason == "max_output_tokens":
-        print(MODULE_NAME + ": GPT response was incomplete due to max output tokens")
+    if response.status == "incomplete":
+        incomplete_reason = getattr(response.incomplete_details, "reason", "unknown")
+        print(MODULE_NAME + ": GPT response was incomplete due to " + str(incomplete_reason))
 
     print(MODULE_NAME + ": Received response from OpenAI")
     if response.output_text and DEBUG:

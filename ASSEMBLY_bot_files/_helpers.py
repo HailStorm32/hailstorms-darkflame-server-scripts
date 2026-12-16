@@ -576,17 +576,21 @@ class BotHelpers():
                 reasoning={
                     "effort": "high",
                     "summary": "auto",
-                    "mode": "standard",
                 },
             )
         except Exception as e:
             print(self._MODULE_NAME + ": ERROR: Failed to make request to OpenAI \n Error: " + str(e))
             return None
 
-        if response.choices[0].message.content and DEBUG:
-            print(self._MODULE_NAME + ": Raw GPT resonse: " + response.choices[0].message.content + "\n\n")
+        if response.status == "incomplete":
+            incomplete_reason = getattr(response.incomplete_details, "reason", "unknown")
+            print(f"{self._MODULE_NAME}: GPT response was incomplete due to {incomplete_reason}")
 
-        return response.choices[0].message.content
+        response_content = response.output_text
+        if response_content and DEBUG:
+            print(self._MODULE_NAME + ": Raw GPT response: " + response_content + "\n\n")
+
+        return response_content
 
 
     def _get_key_from_user_id(self, user_id):
