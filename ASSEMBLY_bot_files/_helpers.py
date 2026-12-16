@@ -555,16 +555,29 @@ class BotHelpers():
         '''
         # Make the request to OpenAI
         try:
-            response = openAIClient.chat.completions.create(
-                model="gpt-4o",
-                messages=[
-                    {"role": "system", "content": WHITELIST_GPT_SYSTEM_MESSAGE},
-                    {"role": "user", "content": user_message}
+            response = client.responses.create(
+                model="gpt-6-luna",
+                instructions=WHITELIST_GPT_SYSTEM_MESSAGE,
+                input=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "input_text",
+                                "text": user_message,
+                            }
+                        ],
+                    }
                 ],
-                temperature=.5,
-                top_p=1,
-                frequency_penalty=0,
-                presence_penalty=0
+                text={
+                    "format": {"type": "text"},
+                    "verbosity": "high",
+                },
+                reasoning={
+                    "effort": "high",
+                    "summary": "auto",
+                    "mode": "standard",
+                },
             )
         except Exception as e:
             print(self._MODULE_NAME + ": ERROR: Failed to make request to OpenAI \n Error: " + str(e))

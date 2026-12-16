@@ -146,26 +146,27 @@ def make_GPT_request(client, nameList):
     # Make the request to OpenAI
     try:
         response = client.responses.create(
-            model="gpt-5-mini",
+            model="gpt-6-luna",
             instructions=FULL_NAME_APPROVAL_GPT_SYSTEM_MESSAGE,
             input=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_text",
-                                "text": user_message,
-                            }
-                        ],
-                    }
-                ],
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": user_message,
+                        }
+                    ],
+                }
+            ],
             text={
                 "format": {"type": "text"},
-                "verbosity": "medium",
+                "verbosity": "high",
             },
             reasoning={
-                "effort": "high",
+                "effort": "medium",
                 "summary": "auto",
+                "mode": "standard",
             },
         )
     except Exception as e:
