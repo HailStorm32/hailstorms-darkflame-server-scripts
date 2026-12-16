@@ -9,3 +9,4 @@ ASSEMBLY_botSettings.py
 countHistory/
 *.log
 __pycache__/
+.vscode/
